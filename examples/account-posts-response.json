@@ -21,7 +21,7 @@
   },
   "meta": {
     "request_id": "req_example",
-    "cost_fen": 5,
+    "cost_fen": 15,
     "balance_fen": 9850
   }
 }
