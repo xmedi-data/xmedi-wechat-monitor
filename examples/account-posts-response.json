@@ -1,0 +1,27 @@
+{
+  "code": 0,
+  "message": "ok",
+  "data": {
+    "has_more": true,
+    "items": [
+      {
+        "app_msg_id": "2247483647",
+        "idx": 1,
+        "title": "示例文章标题：2026 年新媒体行业的三个变化",
+        "digest": "本文梳理了……",
+        "cover": "https://mmbiz.qpic.cn/xxxx/0",
+        "publish_time": "2026-12-05 09:32:00",
+        "url": "https://mp.weixin.qq.com/s/xxxxxxxxxxxx"
+      }
+    ],
+    "next_cursor": "",
+    "page": 1,
+    "page_size": 20,
+    "total": 128
+  },
+  "meta": {
+    "request_id": "req_example",
+    "cost_fen": 5,
+    "balance_fen": 9850
+  }
+}
