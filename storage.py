@@ -78,7 +78,7 @@ class Storage:
                     item.get("title") or "",
                     item.get("url") or "",
                     item.get("digest") or "",
-                    item.get("cover") or "",
+                    item.get("cover_url") or item.get("cover") or "",
                     item.get("publish_time") or "",
                     item.get("idx") or 0,
                     json.dumps(detail, ensure_ascii=False) if detail else None,
