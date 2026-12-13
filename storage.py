@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS articles (
     publish_time TEXT,
     idx REAL,
     detail_json TEXT,                -- wechat.articles.detail 原始返回（可选）
-    metrics_json TEXT,               -- wechat.articles.metrics 原始返回（可选）
+    metrics_json TEXT,               -- wechat.articles.metrics 原始返回；NULL 且 want_metrics=1 表示待补查
+    want_metrics INTEGER NOT NULL DEFAULT 0,  -- 入库时是否开启了 fetch_metrics（区分「不需要」与「补查失败」）
     first_seen_at INTEGER NOT NULL,  -- 首次发现时间戳
     notified INTEGER NOT NULL DEFAULT 0,
     UNIQUE(account_key, article_key)
@@ -34,6 +35,10 @@ class Storage:
         self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        # 旧库（无 want_metrics 列）原地升级
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(articles)").fetchall()}
+        if "want_metrics" not in cols:
+            self._conn.execute("ALTER TABLE articles ADD COLUMN want_metrics INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def close(self) -> None:
@@ -59,8 +64,10 @@ class Storage:
         item: dict,
         detail: dict | None = None,
         metrics: dict | None = None,
+        want_metrics: bool = False,
     ) -> bool:
-        """归档新文章。已存在返回 False。"""
+        """归档新文章。已存在返回 False。
+        want_metrics 记录入库时是否开启了 fetch_metrics，为后续补查失败数据提供依据。"""
         import json
 
         key = self.article_key(item)
@@ -70,8 +77,8 @@ class Storage:
             self._conn.execute(
                 """INSERT INTO articles
                    (account_key, article_key, title, url, digest, cover, publish_time, idx,
-                    detail_json, metrics_json, first_seen_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    detail_json, metrics_json, want_metrics, first_seen_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     account_key,
                     key,
@@ -83,6 +90,7 @@ class Storage:
                     item.get("idx") or 0,
                     json.dumps(detail, ensure_ascii=False) if detail else None,
                     json.dumps(metrics, ensure_ascii=False) if metrics else None,
+                    1 if want_metrics else 0,
                     int(time.time()),
                 ),
             )
@@ -90,6 +98,28 @@ class Storage:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def pending_metrics(self, account_key: str, limit: int = 30) -> list[tuple[str, str]]:
+        """该账号下「开了阅读数但没拿到」的文章 (article_key, url) 列表，用于下一轮补查。
+        补查接口 wechat.articles.metrics 以 url 定位，所以没有 url 的旧数据不在此列。"""
+        rows = self._conn.execute(
+            """SELECT article_key, url FROM articles
+               WHERE account_key = ? AND want_metrics = 1 AND metrics_json IS NULL AND url != ''
+               ORDER BY first_seen_at LIMIT ?""",
+            (account_key, limit),
+        ).fetchall()
+        return [(r["article_key"], r["url"]) for r in rows]
+
+    def update_metrics(self, account_key: str, article_key: str, metrics: dict) -> bool:
+        """补写阅读点赞在看数据。返回是否命中已归档的文章。"""
+        import json
+
+        cur = self._conn.execute(
+            "UPDATE articles SET metrics_json = ? WHERE account_key = ? AND article_key = ?",
+            (json.dumps(metrics, ensure_ascii=False), account_key, article_key),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def mark_notified(self, account_key: str, article_key: str) -> None:
         self._conn.execute(

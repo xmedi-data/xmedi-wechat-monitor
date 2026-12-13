@@ -48,8 +48,16 @@ def resolve_accounts(client: XmediClient, keyword: str) -> None:
     print("把目标账号的 gh_id 填入 config.yaml 的 accounts 列表即可。")
 
 
+# 每轮补阅读数的上限：限制单轮额外调用量， backlog 会分摊到后续轮次
+MAX_METRICS_PER_ROUND = 30
+
+
 def check_account(client: XmediClient, storage: Storage, account: dict, cfg: dict) -> dict:
-    """检查单个公众号，返回 {new: 新文章数, cost: 本轮费用(分)}。余额不足时抛 XmediError 中断。"""
+    """检查单个公众号，返回 {new: 新文章数, cost: 本轮费用(分)}。余额不足时抛 XmediError 中断。
+
+    处理顺序：先落库 → 再补阅读数 → 最后通知。
+    阅读数补查覆盖所有 want_metrics=1 且尚未拿到的文章（含本轮新入库的和历史补查失败的），
+    单次失败的文章不会永久缺失，下一轮会自动重试。"""
     key = account.get("gh_id") or account.get("account_id")
     name = account.get("name") or key
     data, meta = client.account_posts(
@@ -59,34 +67,47 @@ def check_account(client: XmediClient, storage: Storage, account: dict, cfg: dic
     items = data.get("items") or []
     seen = storage.seen_keys(key)
     new_items = [it for it in items if storage.article_key(it) and storage.article_key(it) not in seen]
-    if not new_items:
-        log.info("「%s」无新文章（检查 %d 篇）", name, len(items))
-        return {"new": 0, "cost": cost}
 
-    log.info("「%s」发现 %d 篇新文章", name, len(new_items))
     fetch_metrics = cfg.get("fetch_metrics", False)
     notify_cfg = cfg.get("notify") or {}
+
+    # 第一步：新文章先落库。此后任何环节出问题，文章都已在库里，不会丢。
+    inserted_items = []
     for item in new_items:
-        metrics = None
-        detail = None
-        if fetch_metrics and item.get("url"):
+        if storage.insert_article(key, item, want_metrics=fetch_metrics):
+            inserted_items.append(item)
+
+    if new_items:
+        log.info("「%s」发现 %d 篇新文章", name, len(new_items))
+    else:
+        log.info("「%s」无新文章（检查 %d 篇）", name, len(items))
+
+    # 第二步：补阅读数。pending 含本轮新文章和历史补查失败的文章，失败的下轮再来。
+    metrics_map: dict[str, dict] = {}
+    if fetch_metrics:
+        for article_key, url in storage.pending_metrics(key, limit=MAX_METRICS_PER_ROUND):
             try:
-                metrics, m2 = client.article_metrics(url=item["url"])
+                metrics, m2 = client.article_metrics(url=url)
                 cost += m2.get("cost_fen") or 0
+                storage.update_metrics(key, article_key, metrics)
+                metrics_map[article_key] = metrics
             except XmediError as exc:
                 if exc.error_code == "INSUFFICIENT_BALANCE":
                     raise
-                log.warning("获取文章数据失败（%s）：%s", exc.error_code, exc.message)
-        inserted = storage.insert_article(key, item, detail=detail, metrics=metrics)
-        if not inserted:
-            continue
+                log.warning("获取文章数据失败（%s），下轮自动补查：%s", exc.error_code, exc.message)
+
+    # 第三步：通知。文章已落库，通知失败只影响提醒，不影响归档。
+    for item in inserted_items:
+        article_key = storage.article_key(item)
+        metrics = metrics_map.get(article_key)
         title = f"公众号更新：{item.get('title') or '(无标题)'}"
         text = format_article_text(name, item, metrics)
         print("\n" + text + "\n")
         if notify_cfg:
+            # notified=1 表示通知流程已执行；notify 内部失败只记日志不报错，不代表送达
             notify(notify_cfg, title, text)
-            storage.mark_notified(key, storage.article_key(item))
-    return {"new": len(new_items), "cost": cost}
+            storage.mark_notified(key, article_key)
+    return {"new": len(inserted_items), "cost": cost}
 
 
 def run_once(client: XmediClient, storage: Storage, cfg: dict) -> dict:
