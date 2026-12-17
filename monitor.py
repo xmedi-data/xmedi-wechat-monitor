@@ -34,12 +34,12 @@ def load_config(path: str) -> dict:
 
 def resolve_accounts(client: XmediClient, keyword: str) -> None:
     """按名称搜索公众号，打印候选账号的 gh_id，方便复制进配置文件。"""
-    data, meta = client.search_accounts(keyword)
+    data, _meta = client.search_accounts(keyword)
     items = data.get("items") or []
     if not items:
         print(f"没有找到与「{keyword}」相关的公众号")
         return
-    print(f"「{keyword}」候选公众号（cost_fen={meta.get('cost_fen')}）：")
+    print(f"「{keyword}」候选公众号：")
     for it in items[:10]:
         gh = it.get("gh_id") or it.get("account_id") or ""
         name = it.get("nickname") or it.get("name") or ""
@@ -53,17 +53,16 @@ MAX_METRICS_PER_ROUND = 30
 
 
 def check_account(client: XmediClient, storage: Storage, account: dict, cfg: dict) -> dict:
-    """检查单个公众号，返回 {new: 新文章数, cost: 本轮费用(分)}。余额不足时抛 XmediError 中断。
+    """检查单个公众号，返回 {new: 新文章数}。余额不足时抛 XmediError 中断。
 
     处理顺序：先落库 → 再补阅读数 → 最后通知。
     阅读数补查覆盖所有 want_metrics=1 且尚未拿到的文章（含本轮新入库的和历史补查失败的），
     单次失败的文章不会永久缺失，下一轮会自动重试。"""
     key = account.get("gh_id") or account.get("account_id")
     name = account.get("name") or key
-    data, meta = client.account_posts(
+    data, _meta = client.account_posts(
         account_id=account.get("account_id", ""), gh_id=account.get("gh_id", ""), page=1
     )
-    cost = meta.get("cost_fen") or 0
     items = data.get("items") or []
     seen = storage.seen_keys(key)
     new_items = [it for it in items if storage.article_key(it) and storage.article_key(it) not in seen]
@@ -87,8 +86,7 @@ def check_account(client: XmediClient, storage: Storage, account: dict, cfg: dic
     if fetch_metrics:
         for article_key, url in storage.pending_metrics(key, limit=MAX_METRICS_PER_ROUND):
             try:
-                metrics, m2 = client.article_metrics(url=url)
-                cost += m2.get("cost_fen") or 0
+                metrics, _m2 = client.article_metrics(url=url)
                 storage.update_metrics(key, article_key, metrics)
                 metrics_map[article_key] = metrics
             except XmediError as exc:
@@ -107,16 +105,15 @@ def check_account(client: XmediClient, storage: Storage, account: dict, cfg: dic
             # notified=1 表示通知流程已执行；notify 内部失败只记日志不报错，不代表送达
             notify(notify_cfg, title, text)
             storage.mark_notified(key, article_key)
-    return {"new": len(inserted_items), "cost": cost}
+    return {"new": len(inserted_items)}
 
 
 def run_once(client: XmediClient, storage: Storage, cfg: dict) -> dict:
-    total = {"new": 0, "cost": 0, "errors": 0}
+    total = {"new": 0, "errors": 0}
     for account in cfg["accounts"]:
         try:
             result = check_account(client, storage, account, cfg)
             total["new"] += result["new"]
-            total["cost"] += result["cost"]
         except XmediError as exc:
             if exc.error_code == "INSUFFICIENT_BALANCE":
                 log.error("余额不足，监控停止。请到 https://www.xmedi.cn/console 充值")
@@ -160,13 +157,13 @@ def main() -> None:
 
     if args.once:
         total = run_once(client, storage, cfg)
-        log.info("本轮完成：新文章 %d 篇，费用 %s 分，错误 %d 个", total["new"], total["cost"], total["errors"])
+        log.info("本轮完成：新文章 %d 篇，错误 %d 个", total["new"], total["errors"])
         return
 
     log.info("开始持续监控 %d 个公众号，每 %d 分钟一轮", len(cfg["accounts"]), interval // 60)
     while True:
         total = run_once(client, storage, cfg)
-        log.info("本轮完成：新文章 %d 篇，费用 %s 分，错误 %d 个", total["new"], total["cost"], total["errors"])
+        log.info("本轮完成：新文章 %d 篇，错误 %d 个", total["new"], total["errors"])
         time.sleep(interval)
 
 
